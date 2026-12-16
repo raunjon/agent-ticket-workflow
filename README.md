@@ -59,7 +59,7 @@ You need:
 
 - Claude Code with an Atlassian (Jira) connector.
 - The `gh` CLI signed in, plus `jq`.
-- The [Codex GitHub connector](https://developers.openai.com/codex/cloud/code-review) on the repo, if you want
+- The Codex GitHub connector (code review) enabled on the repo, if you want
   the second-model review. Without it, the first two skills still work and you review the PR yourself.
 
 `watch-pr.sh` has its own tests: `bash skills/watching-pr-for-codex/watch-pr_test.sh` (fixtures and a fake `gh`,
