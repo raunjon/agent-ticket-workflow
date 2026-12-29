@@ -1,7 +1,7 @@
 # Agent ticket workflow
 
-Four Claude Code skills that take a piece of work from "ticket this" to a reviewed pull request, with a person
-deciding what gets built and what gets merged.
+Six Claude Code skills that take a piece of work from "ticket this" (or "plan the next phase") to reviewed pull
+requests, with a person deciding what gets built and what gets merged.
 
 I work alone with AI coding agents, often several at once. Jira is how I see what each one is doing, and small
 tickets are how I keep each change small enough to read. These are the skills I use every day, with the details of
@@ -28,12 +28,25 @@ my own projects removed.
 | [`watching-pr-for-codex`](skills/watching-pr-for-codex/SKILL.md) | a PR is open | Listens for the review instead of polling by hand, and knows a clean review from a receipt |
 | [`resolving-pr-review-comments`](skills/resolving-pr-review-comments/SKILL.md) | the review has findings | Judges each comment (fix, push back or defer), fixes with a test, replies per thread, asks for a fresh review |
 
+## Epics
+
+Two more skills work a level up, on a whole epic instead of one ticket.
+
+| Skill | When it runs | What it's for |
+|---|---|---|
+| [`planning-an-epic`](skills/planning-an-epic/SKILL.md) | "plan the next phase" | Takes stock in the code, discusses the options, asks the decisions that size the epic in one go, then writes the epic and its one-PR tickets in Jira and updates the roadmap. Never starts building |
+| [`running-an-epic`](skills/running-an-epic/SKILL.md) | "run APP-90" | Works the epic's tickets in order as a chain: build, self-review checklist, PR, wait on Codex with a watcher, fix every finding, then on to the next ticket. Asks once per epic, not per ticket |
+
+Both read an **Epic facts** section in `docs/ticket-workflow.md` (base branch, Jira ids, verify commands, who merges,
+and a growing list of extra checks), so nothing about one project lives in the skills.
+
 ## What the person still does
 
 - Decides what gets ticketed, and answers when two readings of a request would produce different tickets.
 - Says where to work and whether to build a preview.
 - Tries the preview by hand for UI work. See [docs/preview.md](docs/preview.md).
-- Reads every PR and merges it. No skill here merges anything.
+- Reads every PR and merges it. No skill here merges anything, unless you tell `running-an-epic` it may (the
+  **Merge** line in the Epic facts): then it merges only when Codex is clean on the head commit and CI is green.
 
 ## Why it's built this way
 
@@ -62,7 +75,8 @@ You need:
 - The Codex GitHub connector (code review) enabled on the repo, if you want
   the second-model review. Without it, the first two skills still work and you review the PR yourself.
 
-`watch-pr.sh` has its own tests: `bash skills/watching-pr-for-codex/watch-pr_test.sh` (fixtures and a fake `gh`,
+`running-an-epic` uses its own small watcher, `scripts/watch-codex.sh`, which waits for Codex's review of the head
+commit and then for CI. `watch-pr.sh` has its own tests: `bash skills/watching-pr-for-codex/watch-pr_test.sh` (fixtures and a fake `gh`,
 no network).
 
 ## Adapting it

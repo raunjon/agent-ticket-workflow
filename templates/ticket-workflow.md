@@ -21,3 +21,19 @@ project fact, so nothing about your setup has to live in the skills themselves.
 
 Follow the `working-on-a-ticket` skill. Notes specific to this repo go here, for example how to set up a new
 worktree (`npm install`, copy the git-ignored env file) or which account `gh` must run as.
+
+## Epic facts
+
+Read by `planning-an-epic` and `running-an-epic`. If a line is missing, the skill works it out once and adds it in
+the epic's first PR.
+
+- **Repo / base:** `yourteam/app`, PRs into `main`
+- **Jira:** site `yourteam.atlassian.net`, project `APP`, cloudId `<id>`; transitions `<id>` To Do, `<id>` In
+  Progress, `<id>` Testing, `<id>` Done
+- **Verify:** `npm run lint`; `npm run typecheck`; `npm test` (about 2 min)
+- **Review:** Codex via `@codex review`
+- **Merge:** I merge (or: "merge when Codex is clean on the head commit and CI is green")
+- **Standing rules:** none
+- **Extra checks:** none yet; add a line each time a review finds a new kind of bug
+- **Planning:** issue types Epic and Task; assignee `<accountId>`; new tickets go to `<id>` To Do; roadmap: README
+  "Coming next"; designs: none
