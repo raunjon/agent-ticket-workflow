@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+# Start Claude Code on a Jira ticket from inside a project.
+#
+#   ticket [<jira-ticket-link-or-key>] [--here] [--setup-only] [--print]
+#
+# Run it from anywhere inside a git repo. The first time in a project it installs the skills (into the project's
+# .claude/skills/ or your ~/.claude/skills/) and writes docs/ticket-workflow.md from a few questions, with answers
+# guessed from the repo as defaults. Then it asks the ticket's own questions (where to work, preview) and starts
+# Claude in the background with the working-on-a-ticket skill: branch, build, PR, review loop, with a log under
+# .claude/ticket-runs/. Claude may only use the tools the workflow needs (file edits, git, gh, the project's
+# checks, the PR watcher, Jira); anything else is refused and reported in the log. You still read and merge every PR.
+#
+#   --here        run Claude in this terminal instead (same permissions, and you can answer it)
+#   --setup-only  install and configure, but don't start Claude
+#   --print       print the claude command instead of running it
+#   --yes         ask nothing: a repo that isn't set up is an error, and the ticket's questions take their defaults
+#   --json        for orchestrators (e.g. a dashboard that runs claude itself): print the run as one JSON object
+#                 {key, url, prompt, args, jiraServer, facts} and start nothing. Use with --yes. Exit 3 with
+#                 {"error": ...} when the repo isn't set up. The orchestrator watches the PR, not Claude.
+#   --preview yes|no   answer the preview question up front (default no)
+# Env: TICKET_CLAUDE replaces the claude binary (tests); TICKET_SKILLS_HOME replaces ~/.claude/skills.
+set -euo pipefail
+
+# Follow symlinks (e.g. ~/.local/bin/ticket -> <clone>/bin/ticket) to find the clone.
+self=$0
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in /*) self=$target ;; *) self=$(dirname "$self")/$target ;; esac
+done
+here=$(cd "$(dirname "$self")" && pwd)
+# The skills come from the clone this script lives in (bin/ticket, possibly symlinked into your PATH).
+src=$(cd "$here/.." && pwd)/skills
+claude_bin=${TICKET_CLAUDE:-claude}
+global_skills=${TICKET_SKILLS_HOME:-$HOME/.claude/skills}
+skills="working-on-a-ticket writing-jira-tickets watching-pr-for-codex resolving-pr-review-comments planning-an-epic running-an-epic"
+
+link="" setup_only="" print="" here_mode="" assume_yes="" json="" preview_answer=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --setup-only) setup_only=1 ;;
+    --print) print=1 ;;
+    --here|-i) here_mode=1 ;;
+    --yes|-y) assume_yes=1 ;;
+    --json) json=1 ;;
+    --preview)
+      case ${2:-} in yes|no) preview_answer=$2; shift ;; *) echo "ticket: --preview takes yes or no" >&2; exit 2 ;; esac ;;
+    -h|--help) sed -n '2,22p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "ticket: unknown option $1" >&2; exit 2 ;;
+    *) link=$1 ;;
+  esac
+  shift
+done
+
+die() {
+  if [ -n "$json" ]; then jq -cn --arg e "$*" '{error: $e}'; else echo "ticket: $*" >&2; fi
+  exit 1
+}
+# not_set_up <reason>: the repo needs setup questions, which --yes can't ask.
+not_set_up() {
+  if [ -n "$json" ]; then jq -cn --arg e "$1" '{error: $e}'; else echo "ticket: $1" >&2; fi
+  exit 3
+}
+[ -z "$json" ] || command -v jq >/dev/null 2>&1 || { echo '{"error":"jq is not installed"}'; exit 1; }
+# ask <prompt> <default>: prints the answer, or the default on an empty line.
+ask() {
+  local reply
+  if [ -n "$2" ]; then printf '%s [%s]: ' "$1" "$2" >&2; else printf '%s: ' "$1" >&2; fi
+  IFS= read -r reply || true
+  echo "${reply:-$2}"
+}
+yes_no() { case $(ask "$1 (y/n)" "$2") in [Yy]*) return 0 ;; *) return 1 ;; esac; }
+
+[ -d "$src/working-on-a-ticket" ] || die "can't find the skills next to this script (looked in $src)"
+root=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside a git repo"
+cd "$root"
+for tool in git gh jq; do command -v "$tool" >/dev/null 2>&1 || echo "ticket: warning: $tool isn't installed; the skills need it" >&2; done
+
+# --- 1. The ticket ---------------------------------------------------------------------------------------------
+[ -n "$link" ] || [ -n "$setup_only" ] || [ -z "$assume_yes" ] || die "--yes needs a ticket link or key"
+[ -n "$link" ] || [ -n "$setup_only" ] || link=$(ask "Jira ticket link or key (e.g. https://yourteam.atlassian.net/browse/APP-12)" "")
+site="" key=""
+if [ -n "$link" ]; then
+  key=$(printf '%s' "$link" | grep -oE '[A-Z][A-Z0-9_]+-[0-9]+' | tail -1) || true
+  [ -n "$key" ] || die "no ticket key (like APP-12) in: $link"
+  site=$(printf '%s' "$link" | sed -nE 's#^https?://([^/]+).*#\1#p')
+fi
+
+# --- 2. Skills ---------------------------------------------------------------------------------------------------
+# A linked worktree only has what's committed. Setup kept uncommitted in the main checkout (the facts file, project
+# skills) is copied in, and kept out of commits, so a ticket can run in a fresh worktree.
+main_root=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+# In a submodule git lists its git dir (.git/modules/<name>) as the main worktree; the checkout is its core.worktree.
+if [ -n "$main_root" ] && [ ! -e "$main_root/.git" ]; then
+  sub_wt=$(git --git-dir="$main_root" config core.worktree 2>/dev/null) || true
+  [ -n "$sub_wt" ] && main_root=$(cd "$main_root" && cd "$sub_wt" && pwd -P)
+fi
+if [ -n "$main_root" ] && [ "$main_root" != "$root" ] && [ -d "$main_root" ]; then
+  exclude=$(git rev-parse --git-common-dir)/info/exclude
+  borrow() { # borrow <path relative to the repo root>
+    [ -e "$1" ] || [ ! -e "$main_root/$1" ] && return 0
+    mkdir -p "$(dirname "$1")" && cp -R "$main_root/$1" "$1"
+    if ! git -C "$main_root" ls-files --error-unmatch "$1" >/dev/null 2>&1; then
+      mkdir -p "$(dirname "$exclude")"; grep -qxF "/$1" "$exclude" 2>/dev/null || echo "/$1" >> "$exclude"
+    fi
+    echo "ticket: copied $1 from $main_root" >&2
+  }
+  borrow docs/ticket-workflow.md
+  for s in $skills; do borrow ".claude/skills/$s"; done
+  # Git-ignored local files a fresh worktree needs to run its tests (dev config, test secrets), named in the facts'
+  # "Local files" row. Only paths inside the repo.
+  for f in $(sed -nE 's/^\| Local files \| (.*) \|[[:space:]]*$/\1/p' docs/ticket-workflow.md 2>/dev/null | head -1 |
+      grep -oE '`[^`]+`' | tr -d '`'); do
+    case $f in /* | ../* | */../* | */.. | ..) echo "ticket: skipped local file outside the repo: $f" >&2 ;; *) borrow "$f" ;; esac
+  done
+fi
+
+missing=""
+for s in $skills; do
+  [ -f ".claude/skills/$s/SKILL.md" ] || [ -f "$global_skills/$s/SKILL.md" ] || missing="$missing $s"
+done
+if [ -n "$missing" ]; then
+  [ -z "$assume_yes" ] || not_set_up "skills not installed:$missing (run ticket here once without --yes to install them)"
+  echo "Skills not installed yet:$missing" >&2
+  case $(ask "Install them for this project (p) or for every project (g)?" "p") in
+    [Gg]*) dest=$global_skills ;;
+    *) dest=.claude/skills ;;
+  esac
+  mkdir -p "$dest"
+  for s in $missing; do cp -R "$src/$s" "$dest/"; done
+  echo "Installed into $dest" >&2
+fi
+
+# --- 3. Project facts ------------------------------------------------------------------------------------------
+facts=docs/ticket-workflow.md
+if [ ! -f "$facts" ]; then
+  [ -z "$assume_yes" ] || not_set_up "no $facts in this repo (run ticket here once without --yes to write it)"
+  echo "No $facts yet; a few questions to write it (Enter takes the default)." >&2
+
+  default_base=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##') || true
+  [ -n "$default_base" ] || default_base=$(git branch --show-current 2>/dev/null || echo main)
+  repo_slug=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) ||
+    repo_slug=$(git remote get-url origin 2>/dev/null | sed -E 's#(\.git)?$##; s#^.*[:/]([^/]+/[^/]+)$#\1#') || repo_slug=""
+
+  # Guess the checks from the repo's own tooling.
+  checks=""
+  if [ -f package.json ] && command -v jq >/dev/null 2>&1; then
+    pm=npm; [ -f pnpm-lock.yaml ] && pm=pnpm; [ -f yarn.lock ] && pm=yarn; [ -f bun.lockb ] || [ -f bun.lock ] && pm=bun
+    for s in lint typecheck test build; do
+      if jq -e --arg s "$s" '.scripts[$s]' package.json >/dev/null 2>&1; then checks="${checks:+$checks, }\`$pm run $s\`"; fi
+    done
+  elif [ -f Gemfile ]; then
+    [ -f bin/rails ] && checks="\`bin/rails test\`"; grep -q rubocop Gemfile && checks="${checks:+$checks, }\`bundle exec rubocop\`"
+  elif [ -f pyproject.toml ]; then
+    grep -q ruff pyproject.toml && checks="\`ruff check .\`"; checks="${checks:+$checks, }\`pytest\`"
+  elif [ -f Cargo.toml ]; then checks="\`cargo clippy\`, \`cargo test\`"
+  elif [ -f go.mod ]; then checks="\`go vet ./...\`, \`go test ./...\`"
+  elif [ -f Makefile ] && grep -qE '^test:' Makefile; then checks="\`make test\`"
+  fi
+
+  install=""
+  if [ -f package.json ]; then install="\`${pm:-npm} install\`"
+  elif [ -f Gemfile ]; then install="\`bundle install\`"
+  elif [ -f uv.lock ]; then install="\`uv sync\`"
+  fi
+  proj=${key%-*}
+  site=$(ask "Jira site" "${site:-yourteam.atlassian.net}")
+  proj=$(ask "Jira project key" "${proj:-APP}")
+  base=$(ask "Base branch PRs go into" "$default_base")
+  branch_fmt=$(ask "Branch name format" "$proj-<number>-<short-slug>")
+  if yes_no "Ask same checkout or new worktree before each ticket?" "y"; then worktree=yes; else worktree=no; fi
+  checks=$(ask "Checks before a PR (commands, comma-separated)" "$checks")
+  [ -n "$checks" ] || checks="none set: ask me"
+  pr_status=$(ask "Jira status once the PR is open" "Testing")
+  done_means=$(ask "Done means" "merged")
+  if yes_no "Is Codex set up to review PRs on this repo?" "y"; then reviewer="Codex (\`@codex review\` comment), then me"; review_line="Codex via \`@codex review\`"
+  else reviewer="me"; review_line="none: I review"; fi
+  previews=$(ask "Branch previews (describe, or 'none')" "none")
+  merge=$(ask "Who merges epic PRs (for running-an-epic)" "I merge")
+  extra=$(ask "Commands Claude may run without asking, besides git, gh and the checks (comma-separated)" "$install")
+  jira_server=$(ask "Name of your Jira MCP server in Claude Code (see: claude mcp list)" "atlassian")
+
+  mkdir -p docs
+  cat > "$facts" <<EOF
+# Ticket workflow
+
+Project facts for the ticket skills. Written by \`ticket\`; edit freely.
+
+| Fact | Value |
+|---|---|
+| Jira site | \`$site\` |
+| Project key | \`$proj\` |
+| Base branch | \`$base\` |
+| Branch format | \`$branch_fmt\` |
+| Ask about a worktree first | $worktree |
+| Checks before a PR | $checks |
+| "PR open" status | $pr_status |
+| Done means | $done_means |
+| Reviewer | $reviewer |
+| Previews | $previews |
+| Jira MCP server | \`$jira_server\` |
+| Also allowed | ${extra:-none} |
+
+## Steps
+
+Follow the \`working-on-a-ticket\` skill. Notes specific to this repo go here, for example how to set up a new
+worktree or which account \`gh\` must run as.
+
+## Epic facts
+
+Read by \`planning-an-epic\` and \`running-an-epic\`, which fill in what's missing (Jira ids, planning) on first use.
+
+- **Repo / base:** \`${repo_slug:-<owner/repo>}\`, PRs into \`$base\`
+- **Jira:** site \`$site\`, project \`$proj\`
+- **Verify:** $checks
+- **Review:** $review_line
+- **Merge:** $merge
+- **Standing rules:** none
+- **Extra checks:** none yet
+EOF
+  echo "Wrote $facts. Commit it with your first ticket's PR, or on its own." >&2
+fi
+
+# --- 4. Go -------------------------------------------------------------------------------------------------------
+if [ -n "$setup_only" ] || [ -z "$link" ]; then echo "Set up. Run: ticket <jira-link>" >&2; exit 0; fi
+# fact <row name>: the value column of that row in the facts table.
+fact() { sed -nE "s/^\| $1 \| (.*) \|[[:space:]]*$/\1/p" "$facts" 2>/dev/null | head -1; }
+# A bare key: build the link from the site in the project's facts.
+[ -n "$site" ] || site=$(fact "Jira site" | tr -d '`')
+# The facts may hold a whole Jira URL (a board, say): keep the host.
+site=$(printf '%s' "$site" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')
+case $link in http*) url=$link ;; *) url=${site:+https://$site/browse/}$key ;; esac
+
+# Where the skills are, for the watcher's path.
+if [ -f ".claude/skills/working-on-a-ticket/SKILL.md" ]; then sk=$root/.claude/skills; else sk=$global_skills; fi
+watch="WATCH_MAX_MINUTES=9 bash $sk/watching-pr-for-codex/watch-pr.sh"
+
+# Every backticked command in the checks and extra rows becomes an allowed Bash prefix.
+jira_server=$(fact "Jira MCP server" | tr -d '`'); jira_server=${jira_server:-atlassian}
+allowed=(Read Edit Write Glob Grep TodoWrite "mcp__$jira_server"
+  "Bash(git:*)" "Bash(gh:*)" "Bash(jq:*)" "Bash(ls:*)" "Bash(cat:*)" "Bash(mkdir:*)" "Bash($watch:*)")
+while IFS= read -r cmd; do
+  [ -n "$cmd" ] && allowed+=("Bash($cmd:*)")
+done < <( { fact "Checks before a PR"; fact "Also allowed"; } | grep -oE '`[^`]+`' | tr -d '`')
+
+# The ticket's own questions, asked now because nobody can answer them mid-run.
+# In --here mode Claude asks them itself.
+where="the current checkout"
+[ -z "$json" ] || where="the current checkout (a fresh worktree made for this ticket; create the branch here)"
+if [ -z "$here_mode" ] && [ -z "$assume_yes" ] && [ "$(fact "Ask about a worktree first")" = yes ]; then
+  busy=""
+  [ "$(git worktree list | wc -l)" -gt 1 ] && busy=1
+  [ -n "$(git status --porcelain)" ] && busy=1
+  if [ -n "$busy" ]; then def=w; else def=s; fi
+  case $(ask "Work in the same checkout (s) or a new worktree (w)?" "$def") in [Ww]*) where="a new worktree" ;; esac
+fi
+preview="no preview (the repo has none)"
+pv=$(fact "Previews")
+if [ -z "$here_mode" ] && [ -n "$pv" ] && [ "$pv" != none ]; then
+  if [ -n "$preview_answer" ] || [ -n "$assume_yes" ]; then
+    [ "$preview_answer" = yes ] && preview="yes, build a preview" || preview="no preview"
+  elif yes_no "Build a preview for this ticket?" "n"; then preview="yes, build a preview"; else preview="no preview"; fi
+fi
+
+if [ -n "$json" ]; then
+  # An orchestrator runs claude itself and watches the PR; Claude stops once review is requested.
+  prompt="Work on this Jira ticket with the working-on-a-ticket skill: $url
+
+You are running in the background and nobody can answer questions. The user has already answered:
+- Where to work: $where.
+- Preview: $preview.
+Rules for this run:
+- Run one plain command per shell call: no \`;\` chains, no \`export\`, no variables or \`\$(...)\`. Those can't be
+  checked before they run, so they are refused. Put settings a command needs in a (git-ignored) config file instead.
+- If you would need to ask anything else, or a tool is still refused in its plain form, stop and say exactly what
+  you need.
+- An orchestrator watches the PR for you: after posting @codex review and moving the ticket to the PR-open status,
+  stop. Don't run the watcher. When you are resumed with review findings, fix them, push, post @codex review again
+  and stop.
+- Never merge.
+- End with a short report: the PR link, the ticket status, and anything left for the user.
+
+If a decision only the user can make blocks you (product or business choice, the ticket and the code disagree on
+scope, a dependency isn't merged), stop and end your output with exactly:
+NEEDS-YOU: <one-sentence question>
+OPTIONS: <option a> | <option b>
+CONTEXT: <two or three lines>
+(OPTIONS is optional.)"
+  # The orchestrator waits, so the watcher isn't needed.
+  json_allowed=()
+  for t in "${allowed[@]}"; do [ "$t" = "Bash($watch:*)" ] || json_allowed+=("$t"); done
+  jq -cn --arg key "$key" --arg url "$url" --arg prompt "$prompt" --arg jira "$jira_server" --arg facts "$facts" \
+    '{key: $key, url: $url, prompt: $prompt, args: $ARGS.positional, jiraServer: $jira, facts: $facts}' \
+    --args -- --permission-mode acceptEdits --allowed-tools "${json_allowed[@]}"
+  exit 0
+fi
+
+prompt="$url"
+if [ -z "$here_mode" ]; then
+  prompt="Work on this Jira ticket with the working-on-a-ticket skill: $url
+
+You are running in the background and nobody can answer questions. The user has already answered:
+- Where to work: $where.
+- Preview: $preview.
+Rules for this run:
+- If you would need to ask anything else, or a tool is refused, stop and say exactly what you need.
+- Wait for the PR review in the foreground: run \`$watch <pr-number>\` with a 600000 ms timeout, and run it again
+  after codex-silent, up to 6 times in a row; then stop and report. Don't use background tasks, Monitor or
+  ScheduleWakeup: they don't survive a background run.
+- Never merge.
+- End with a short report: the PR link, the review state of the head commit, the ticket status, and anything left
+  for the user."
+fi
+
+args=(--permission-mode acceptEdits --allowed-tools "${allowed[@]}")
+# The prompt goes first: after the variadic --allowed-tools list, claude would wait on stdin for it.
+if [ -n "$print" ]; then
+  [ -n "$here_mode" ] && printf '%q ' "$claude_bin" "$prompt" "${args[@]}" || printf '%q ' "$claude_bin" -p "$prompt" "${args[@]}"
+  echo; exit 0
+fi
+command -v "$claude_bin" >/dev/null 2>&1 || die "claude isn't on your PATH (install Claude Code first)"
+
+# Jira access: without it Claude can't read the ticket or move it.
+if [ -z "${TICKET_SKIP_JIRA_CHECK:-}" ]; then
+  if ! status=$("$claude_bin" mcp get "$jira_server" 2>&1); then
+    echo "ticket: Claude Code has no MCP server named '$jira_server' here, so it can't read or update Jira." >&2
+    echo "  Add Atlassian's:  claude mcp add --transport http $jira_server https://mcp.atlassian.com/v2/mcp" >&2
+    echo "  then sign in with /mcp inside claude. Or set 'Jira MCP server' in $facts to the name you use." >&2
+    yes_no "Start anyway?" "n" || exit 1
+  elif printf '%s' "$status" | grep -qiE 'needs authentication|failed'; then
+    echo "ticket: the '$jira_server' MCP server isn't signed in, and a background run can't sign in." >&2
+    echo "  Run claude in this project, type /mcp, sign in to $jira_server, then run ticket again." >&2
+    [ -n "$here_mode" ] || { yes_no "Start anyway?" "n" || exit 1; }
+  fi
+fi
+
+if [ -n "$here_mode" ]; then
+  echo "Starting Claude on $key in $root" >&2
+  exec "$claude_bin" "$prompt" "${args[@]}"
+fi
+
+runs=.claude/ticket-runs
+mkdir -p "$runs"
+exclude=$(git rev-parse --git-common-dir)/info/exclude
+grep -qxF "$runs/" "$exclude" 2>/dev/null || { mkdir -p "$(dirname "$exclude")"; echo "$runs/" >> "$exclude"; }
+log=$root/$runs/$key-$(date +%Y%m%d-%H%M%S).log
+nohup bash -c '
+  log=$1 key=$2; shift 2
+  "$@" >>"$log" 2>&1; code=$?
+  echo "--- claude exited with $code at $(date)" >>"$log"
+  command -v osascript >/dev/null && osascript -e "display notification \"Finished (exit $code). See the log.\" with title \"ticket $key\"" >/dev/null 2>&1
+' ticket-run "$log" "$key" "$claude_bin" -p "$prompt" "${args[@]}" </dev/null >/dev/null 2>&1 &
+pid=$!
+echo "Claude is working on $key in the background (pid $pid)." >&2
+echo "  Follow it:  tail -f $log" >&2
+echo "  Stop it:    pkill -P $pid" >&2

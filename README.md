@@ -60,7 +60,36 @@ and a growing list of extra checks), so nothing about one project lives in the s
 - **Status is a by-product.** The ticket moves to In Progress when the branch exists and to Testing when the PR
   opens, so the board is accurate without anyone updating it.
 
-## Install
+## Quick start: the `ticket` command
+
+Put the command on your PATH once:
+
+```bash
+ln -s "$PWD/bin/ticket" ~/.local/bin/ticket   # run from this clone; any directory on your PATH works
+```
+
+Then, from anywhere inside a project:
+
+```bash
+ticket https://yourteam.atlassian.net/browse/APP-12   # or just: ticket APP-12, or: ticket (it asks for the link)
+```
+
+The first time in a project it installs the skills (for that project, or for every project) and writes
+`docs/ticket-workflow.md` from a few questions, guessing the base branch and the checks from the repo. Then it
+asks the ticket's own questions (same checkout or worktree, build a preview?) and starts Claude Code **in the
+background** with the ticket, where `working-on-a-ticket` takes over: branch, build, PR, review loop. It prints a
+log path to `tail -f` and shows a notification when Claude finishes.
+
+In the background Claude can't ask for permission, so `ticket` allows only what the workflow needs: file edits,
+`git`, `gh`, the PR watcher, your Jira MCP server, and the checks and extra commands listed in
+`docs/ticket-workflow.md`. Anything else is refused, and Claude says so in the log. Sign in to your Jira MCP server
+once in that project first (`claude`, then `/mcp`): a background run can't sign in.
+
+- `ticket --here APP-12` runs Claude in your terminal instead, with the same allowed tools, so it can ask you.
+- `ticket --setup-only` sets a project up without starting a ticket.
+- `ticket --print APP-12` shows the command it would run.
+
+## Install by hand
 
 1. Copy the folders under `skills/` into your repo's `.claude/skills/` (or `~/.claude/skills/` to use them
    everywhere).
