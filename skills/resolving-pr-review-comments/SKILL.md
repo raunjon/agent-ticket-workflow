@@ -27,7 +27,7 @@ The job isn't done when the code is fixed. A review cycle is a loop that ends on
 
 7. **End the cycle with `@codex review`.** Once every open thread has a reply and the fixes are pushed, post a top-level comment with just `@codex review` to request a fresh pass. Do it with `gh pr comment <num> --body "@codex review"`. This is required, not optional — Codex is wired as a PR reviewer in this repo (see the chatgpt-codex-connector bot's intro) and won't re-review automatically after a push.
 
-8. **Keep listening.** After posting `@codex review`, start the watch from the `watching-pr-for-codex` skill again, so the next round is picked up without the user asking. Skip this when the user only asked for this one round.
+8. **Keep listening.** If your instructions say an orchestrator watches the PR, stop after posting `@codex review`. Otherwise, after posting `@codex review`, start the watch from the `watching-pr-for-codex` skill again, so the next round is picked up without the user asking. Skip this when the user only asked for this one round.
 
 ## When not to post `@codex review`
 

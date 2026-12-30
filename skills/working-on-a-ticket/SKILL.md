@@ -54,7 +54,8 @@ there, ask; don't guess a base branch or a status name.
     once the preview comment appears.
 11. **Update the ticket:** transition to the "PR open" status (Testing or In Review, whichever the project has)
     and comment with the PR link.
-12. **Watch the PR until the review is clean.** Follow `watching-pr-for-codex`: each round of findings goes
+12. **Watch the PR until the review is clean.** **If your instructions say an orchestrator watches the PR**, stop
+    after posting `@codex review` and updating the ticket; don't start `watching-pr-for-codex`. Otherwise: follow `watching-pr-for-codex`: each round of findings goes
     through `resolving-pr-review-comments`, then a fresh review is requested. Report back only when the reviewer
     finds nothing in the PR's current head, or goes silent. The task isn't done before that.
 13. **After the user merges** (and deploys, if the workflow file requires it): transition to Done, and name the
